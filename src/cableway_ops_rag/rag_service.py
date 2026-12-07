@@ -9,6 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from cableway_ops_rag.authz_catalog import (
+    AuthzCatalogService,
+    CredentialStateRegistry,
+    TemporaryGrantRegistry,
+    TemporaryElevationGrant,
+    IssuedRelease,
+)
 from cableway_ops_rag.cable_cite_ledger.service import CableCiteLedger
 from cableway_ops_rag.cable_clause_fuser.contracts import ConditionProfile
 from cableway_ops_rag.cable_clause_fuser.service import CableClauseFuser
@@ -61,6 +68,23 @@ class CablewayOpsRagEngine:
         self.acl_pruner = LicenseAclPruner(role_hierarchy=self.policy_data.get("role_hierarchy"))
         self.rev_resolver = RopewayRevResolver()
 
+        # Dialog regulation catalog + overlap adjudication (temporary elevation / edition overlap)
+        # with monotonic technician credential-state generations and old-result revalidation.
+        self.credential_registry = CredentialStateRegistry(
+            role_hierarchy=self.policy_data.get("role_hierarchy")
+        )
+        self.grant_registry = TemporaryGrantRegistry()
+        self.authz_catalog = AuthzCatalogService(
+            role_hierarchy=self.policy_data.get("role_hierarchy"),
+            role_labels=self.policy_data.get("role_labels", {}),
+            pruner=self.acl_pruner,
+            credential_registry=self.credential_registry,
+            grant_registry=self.grant_registry,
+        )
+        # Edition broadcasts invalidate the ACL pruner; fan the same event into the
+        # adjudication cache so old permission rulings die immediately on position-rule release.
+        self.acl_pruner.add_invalidation_listener(self.authz_catalog.adjudicator)
+
         ret_cfg = self.policy_data.get("retrieval", {})
         self.fuser = CableClauseFuser(
             bm25_k1=float(ret_cfg.get("bm25_k1", 1.5)),
@@ -108,7 +132,217 @@ class CablewayOpsRagEngine:
             "clause_count": len(active.clauses),
             "ledger_entries": chain.checked_count,
             "ledger_chain_valid": chain.valid,
+            "credential_states": len(self.credential_registry.list_records()),
+            "temporary_grants": len(self.grant_registry.list_grants()),
+            "adjudication_cache_entries": len(self.authz_catalog.adjudicator._cache),
         }
+
+    # ------------------------------------------------------------------
+    # Dialog regulation catalog + overlap adjudication + authorization state
+    # ------------------------------------------------------------------
+    def _active_revision_clean_clauses(self, active: Any) -> list[dict[str, Any]]:
+        """Return active-edition clauses after revision DAG resolution and blocked-clause removal."""
+        rev_res = self.rev_resolver.resolve_revisions(
+            clauses=active.clauses,
+            edition_id=active.edition_id,
+            config_hash=active.config_hash,
+            strict_cycles=False,
+        )
+        active_ids = set(rev_res.active_clause_ids)
+        return [c for c in active.clauses if str(c.get("clause_id")) in active_ids]
+
+    @staticmethod
+    def _policy_windows(active: Any) -> list[dict[str, Any]]:
+        return list(active.policy.get("acl_policy_windows", []))
+
+    @staticmethod
+    def _legacy_overlap_layers(active: Any, override: Sequence[Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
+        """Resolve legacy rule layers: explicit request override wins, else policy edition overlap."""
+        if override is not None:
+            return [dict(item) for item in override]
+        overlap = active.policy.get("edition_overlap") or active.policy.get("authz_overlap")
+        if not overlap:
+            return []
+        if isinstance(overlap, list):
+            return [dict(item) for item in overlap]
+        return [dict(overlap)]
+
+    def build_regulation_catalog(
+        self,
+        credential: TechnicianCredential,
+        station_id: str,
+        query_time_utc: str | None = None,
+        temporary_grants: Sequence[Mapping[str, Any] | TemporaryElevationGrant] = (),
+        temporary_elevations: Sequence[Mapping[str, Any] | TemporaryElevationGrant] = (),
+        legacy_layers: Sequence[Mapping[str, Any]] | None = None,
+        edition_overlap: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        policy_windows: Sequence[Mapping[str, Any]] | None = None,
+        issue_release: bool = True,
+        record_ledger: bool = False,
+    ) -> dict[str, Any]:
+        """Return the currently queryable regulation list with the stamped credential status.
+
+        Runs revision blocking first, then the overlap adjudication doctrine, and returns the
+        full catalog dictionary (allowed entries, per-clause rulings, overlap diagnostics and
+        a release receipt that later calls :meth:`revalidate_stored_release` can check).
+        """
+        q_time = query_time_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        active = self.vault.get_active_edition()
+        active_clauses = self._active_revision_clean_clauses(active)
+        windows = self._policy_windows(active) if policy_windows is None else list(policy_windows)
+        if legacy_layers is None and edition_overlap is not None:
+            legacy_layers = (
+                [dict(edition_overlap)] if isinstance(edition_overlap, Mapping)
+                else [dict(item) for item in edition_overlap]
+            )
+        layers = self._legacy_overlap_layers(active, legacy_layers)
+        grants: list[Any] = list(temporary_grants) + list(temporary_elevations)
+        catalog = self.authz_catalog.build_catalog(
+            clauses=active_clauses,
+            credential=credential,
+            station_id=station_id,
+            query_time_utc=q_time,
+            edition_id=active.edition_id,
+            config_hash=active.config_hash,
+            version=active.version,
+            policy_windows=windows,
+            temporary_grants=grants,
+            legacy_layers=layers,
+            issue_release=issue_release,
+        )
+        payload = catalog.to_dict()
+        payload["service_time_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if record_ledger:
+            self.ledger.append_receipt(
+                entry_id=f"CHK-{uuid.uuid4().hex[:12].upper()}",
+                edition_id=active.edition_id,
+                config_hash=active.config_hash,
+                tech_id=credential.tech_id,
+                role_level=catalog.credential_status.role_level,
+                station_id=station_id,
+                query_text=f"CATALOG:{credential.tech_id}:{q_time}",
+                decision_status="CATALOG_ISSUED" if catalog.credential_status.valid else "ACL_DENIED",
+                reason_code=catalog.credential_status.status_code,
+                cited_clauses=catalog.adjudication.eligible_clause_ids,
+                checklist_lines=tuple(e.title for e in catalog.allowed_entries),
+                recorded_at_utc=q_time,
+            )
+        return payload
+
+    def revalidate_stored_release(
+        self,
+        release: Mapping[str, Any] | IssuedRelease,
+        credential: TechnicianCredential | None = None,
+        query_time_utc: str | None = None,
+        temporary_grants: Sequence[Mapping[str, Any] | TemporaryElevationGrant] = (),
+        legacy_layers: Sequence[Mapping[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Re-check an old catalog/search-result release against current state and edition."""
+        active = self.vault.get_active_edition()
+        active_clauses = self._active_revision_clean_clauses(active)
+        windows = self._policy_windows(active)
+        layers = self._legacy_overlap_layers(active, legacy_layers)
+        result = self.authz_catalog.revalidate_release(
+            release=release,
+            clauses=active_clauses,
+            credential=credential,
+            query_time_utc=query_time_utc,
+            current_config_hash=active.config_hash,
+            policy_windows=windows,
+            temporary_grants=temporary_grants,
+            legacy_layers=layers,
+        )
+        return result.to_dict()
+
+    def register_credential_state(
+        self, credential: TechnicianCredential, reason: str = "CREDENTIAL_STATE_REGISTERED"
+    ) -> dict[str, Any]:
+        """Upsert the authoritative technician credential and bump its authorization generation."""
+        record = self.credential_registry.upsert(credential, reason=reason)
+        # Credential state change invalidates any adjudication cached for this technician.
+        self.authz_catalog.invalidate_technician(credential.tech_id, reason=reason)
+        return record.to_dict()
+
+    def mutate_credential_state(
+        self,
+        tech_id: str,
+        action: str,
+        value: str | None = None,
+        kind: str = "subsystem",
+        reason: str | None = None,
+    ) -> dict[str, Any]:
+        """Apply suspend/reinstate/demote/revoke-endorsement/add-endorsement and invalidate rulings."""
+        action = action.lower()
+        if action == "suspend":
+            record = self.credential_registry.suspend(tech_id, reason=reason or "TECHNICIAN_SUSPENDED")
+        elif action == "reinstate":
+            record = self.credential_registry.reinstate(tech_id, reason=reason or "TECHNICIAN_REINSTATED")
+        elif action == "demote":
+            if not value:
+                raise ValueError("demote requires the target role_level in 'value'")
+            record = self.credential_registry.demote(tech_id, value, reason=reason or "TECHNICIAN_DEMOTED")
+        elif action in ("revoke_endorsement", "revoke-endorsement", "revoke"):
+            if not value:
+                raise ValueError("revoke_endorsement requires the endorsement value in 'value'")
+            record = self.credential_registry.revoke_endorsement(
+                tech_id, kind, value, reason=reason or "ENDORSEMENT_REVOKED"
+            )
+        elif action in ("add_endorsement", "add-endorsement", "add"):
+            if not value:
+                raise ValueError("add_endorsement requires the endorsement value in 'value'")
+            record = self.credential_registry.add_endorsement(
+                tech_id, kind, value, reason=reason or "ENDORSEMENT_ADDED"
+            )
+        else:
+            raise ValueError(
+                f"Unknown credential state action {action!r}; supported: "
+                "suspend, reinstate, demote, revoke_endorsement, add_endorsement"
+            )
+        self.authz_catalog.invalidate_technician(tech_id, reason=f"STATE_{action.upper()}")
+        return record.to_dict()
+
+    def register_temporary_grant(
+        self, grant: Mapping[str, Any] | TemporaryElevationGrant
+    ) -> dict[str, Any]:
+        """Register a time-boxed temporary elevation grant (临时提级授权)."""
+        stored = self.grant_registry.upsert(grant)
+        # New grant does not change standing credential generations but must not reuse old rulings
+        # computed without the grant; adjudication cache keys already include grants, so only the
+        # technician-scoped entries are proactively cleared.
+        self.authz_catalog.invalidate_technician(stored.tech_id, reason="TEMP_ELEVATION_REGISTERED")
+        return stored.to_dict()
+
+    def revoke_temporary_grant(self, grant_id: str, reason: str = "TEMP_ELEVATION_REVOKED") -> dict[str, Any]:
+        stored = self.grant_registry.revoke(grant_id, reason=reason)
+        self.authz_catalog.invalidate_technician(stored.tech_id, reason="TEMP_ELEVATION_REVOKED")
+        return stored.to_dict()
+
+    def list_credential_states(self) -> list[dict[str, Any]]:
+        return [record.to_dict() for record in self.credential_registry.list_records()]
+
+    def list_temporary_grants(self) -> list[dict[str, Any]]:
+        return [grant.to_dict() for grant in self.grant_registry.list_grants()]
+
+    # ---- descriptive aliases for the dialog catalog / invalidation surface ----
+    def list_queryable_regulations(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`build_regulation_catalog` (the dialog regulation list)."""
+        return self.build_regulation_catalog(*args, **kwargs)
+
+    def adjudicate_overlap(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`build_regulation_catalog` emphasizing overlap adjudication."""
+        return self.build_regulation_catalog(*args, **kwargs)
+
+    def revalidate_search_result(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`revalidate_stored_release` for previously returned search results."""
+        return self.revalidate_stored_release(*args, **kwargs)
+
+    def upsert_technician_credential(self, credential: TechnicianCredential, reason: str = "") -> dict[str, Any]:
+        """Alias for :meth:`register_credential_state`."""
+        return self.register_credential_state(credential, reason=reason or "CREDENTIAL_STATE_REGISTERED")
+
+    def apply_credential_state_action(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`mutate_credential_state`."""
+        return self.mutate_credential_state(*args, **kwargs)
 
     def ask(
         self,
@@ -120,10 +354,19 @@ class CablewayOpsRagEngine:
         condition: ConditionProfile | Mapping[str, Any] | None = None,
         top_k: int = 5,
         record_ledger: bool = True,
+        temporary_grants: Sequence[Mapping[str, Any] | TemporaryElevationGrant] = (),
+        temporary_elevations: Sequence[Mapping[str, Any] | TemporaryElevationGrant] = (),
+        legacy_layers: Sequence[Mapping[str, Any]] | None = None,
+        edition_overlap: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None = None,
+        include_catalog: bool = True,
     ) -> dict[str, Any]:
         """Run full ACL-pruned, revision-resolved, citation-grounded maintenance query pipeline."""
         q_time = query_time_utc or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         active = self.vault.get_active_edition()
+
+        # The authoritative registered state (post demotion/endorsement removal/suspension)
+        # wins over a request-supplied credential; without a registry entry they are identical.
+        active_cred, authz_generation, _cred_fp = self.authz_catalog.resolve_credential(credential)
 
         # 1. Lexer cleaning & offset preservation
         lexed = self.lexer.lex_query(query, turns=turns)
@@ -142,14 +385,40 @@ class CablewayOpsRagEngine:
         policy_windows = active.policy.get("acl_policy_windows", [])
         acl_res = self.acl_pruner.prune_clauses(
             clauses=active_clauses,
-            credential=credential,
+            credential=active_cred,
             station_id=station_id,
             query_time_utc=q_time,
             edition_id=active.edition_id,
             config_hash=active.config_hash,
             policy_windows=policy_windows,
         )
-        eligible_set = set(acl_res.eligible_clause_ids)
+
+        # 3b. System overlap adjudication: temporary elevation vs regular rules and
+        #     new edition vs legacy restriction layers. Its ruling is the authoritative
+        #     candidate pool for this dialog turn and is returned as the queryable catalog.
+        overlap_layers = self._legacy_overlap_layers(active, legacy_layers)
+        if overlap_layers == [] and edition_overlap is not None:
+            overlap_layers = (
+                [dict(edition_overlap)] if isinstance(edition_overlap, Mapping)
+                else [dict(item) for item in edition_overlap]
+            )
+        ask_grants: list[Any] = list(temporary_grants) + list(temporary_elevations)
+        catalog = self.authz_catalog.build_catalog(
+            clauses=active_clauses,
+            credential=active_cred,
+            station_id=station_id,
+            query_time_utc=q_time,
+            edition_id=active.edition_id,
+            config_hash=active.config_hash,
+            version=active.version,
+            policy_windows=policy_windows,
+            temporary_grants=ask_grants,
+            legacy_layers=overlap_layers,
+            credential_generation=authz_generation,
+            issue_release=True,
+        )
+        catalog_payload = catalog.to_dict() if include_catalog else None
+        eligible_set = set(catalog.adjudication.eligible_clause_ids)
         eligible_clauses = [c for c in active_clauses if str(c.get("clause_id")) in eligible_set]
         eligible_map = {str(c["clause_id"]): c for c in eligible_clauses}
 
@@ -236,8 +505,8 @@ class CablewayOpsRagEngine:
                 entry_id=entry_id,
                 edition_id=active.edition_id,
                 config_hash=active.config_hash,
-                tech_id=credential.tech_id,
-                role_level=credential.role_level,
+                tech_id=active_cred.tech_id,
+                role_level=active_cred.role_level,
                 station_id=station_id,
                 query_text=lexed.resolved_query,
                 decision_status=decision_status,
@@ -253,6 +522,7 @@ class CablewayOpsRagEngine:
             "config_hash": active.config_hash,
             "decision_status": decision_status,
             "reason_code": reason_code,
+            "regulation_catalog": catalog_payload,
             "lexed_query": {
                 "raw_query": lexed.raw_query,
                 "normalized_query": lexed.normalized_query,

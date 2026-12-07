@@ -43,5 +43,21 @@
       "effective_from": "2026-01-01T00:00:00+08:00",
       "effective_until": "2027-01-01T00:00:00+08:00"
     }
-  ]
+  ],
+  "authz_adjudication": {
+    "policy_id": "RESTRICTION_UNION_SCOPED_ELEVATION_V1",
+    "dialog_catalog_endpoint": "/api/acl/catalog",
+    "grant_raises_role_only": true,
+    "hard_gates": [
+      "CERT_WINDOW_HALF_OPEN_VALID",
+      "NOT_SUSPENDED",
+      "STATION_ENDORSEMENT",
+      "SUBSYSTEM_ENDORSEMENT"
+    ],
+    "restriction_merge": "MAX_ROLE_UNION_OVER_ALL_ACTIVE_RULE_LAYERS",
+    "elevation_merge": "MAX_ROLE_WITHIN_GRANT_SCOPE_AND_HALF_OPEN_WINDOW",
+    "edition_overlap_default_key": "edition_overlap",
+    "invalidate_adjudication_on_publish": true,
+    "revalidate_old_release_on_serve": true
+  }
 }

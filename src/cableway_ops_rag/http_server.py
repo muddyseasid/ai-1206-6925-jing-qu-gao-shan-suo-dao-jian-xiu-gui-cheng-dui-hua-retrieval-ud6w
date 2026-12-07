@@ -17,6 +17,13 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/routes", "summary": "Available JSON API endpoints"},
     {"method": "POST", "path": "/api/lexer/normalize", "summary": "Multi-turn query normalization with offsets"},
     {"method": "POST", "path": "/api/acl/prune", "summary": "Pre-retrieval technician certificate ACL pruning"},
+    {"method": "POST", "path": "/api/acl/catalog", "summary": "Dialog queryable regulation catalog with credential status and overlap adjudication"},
+    {"method": "POST", "path": "/api/acl/adjudicate", "summary": "Alias of /api/acl/catalog overlap adjudication"},
+    {"method": "POST", "path": "/api/acl/credential-state", "summary": "Register/suspend/demote/endorse technician authoritative state"},
+    {"method": "GET", "path": "/api/acl/credential-states", "summary": "List authoritative technician credential generations"},
+    {"method": "POST", "path": "/api/acl/grants", "summary": "Register a time-boxed temporary role elevation grant"},
+    {"method": "POST", "path": "/api/acl/grants/revoke", "summary": "Revoke a temporary elevation grant"},
+    {"method": "POST", "path": "/api/acl/release/revalidate", "summary": "Re-check an old search-result release against current authorization"},
     {"method": "POST", "path": "/api/revisions/resolve", "summary": "Revision chain SCC DAG resolution"},
     {"method": "POST", "path": "/api/rag/ask", "summary": "Full grounded maintenance checklist query"},
     {"method": "POST", "path": "/api/editions/publish", "summary": "Optimistic-lock SOP edition publish"},
@@ -74,6 +81,16 @@ class CablewayRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/routes":
             self._send_json(HTTPStatus.OK, {"routes": list(ROUTE_CATALOG)})
+            return
+        if path in ("/api/acl/credential-states", "/api/acl/credentials", "/api/acl/states"):
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "states": self.engine.list_credential_states(),
+                    "events": [e.to_dict() for e in self.engine.credential_registry.list_events()],
+                    "grants": self.engine.list_temporary_grants(),
+                },
+            )
             return
         if path == "/api/ledger/entries":
             entries = [e.to_dict() for e in self.engine.ledger.list_entries(limit=200)]
@@ -151,6 +168,88 @@ class CablewayRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path in (
+                "/api/acl/catalog", "/api/acl/adjudicate", "/api/acl/overlap",
+                "/api/acl/overlap/adjudicate", "/api/authz/catalog",
+                "/api/regulation/catalog", "/api/catalog",
+            ):
+                cred = _credential_from_dict(body["credential"])
+                grants = body.get(
+                    "temporary_grants",
+                    body.get("temporary_elevations", body.get("grants", [])),
+                )
+                payload = self.engine.build_regulation_catalog(
+                    credential=cred,
+                    station_id=str(body.get("station_id", "SUMMIT_ST")),
+                    query_time_utc=body.get("query_time_utc"),
+                    temporary_grants=grants,
+                    temporary_elevations=body.get("temporary_elevations", []),
+                    legacy_layers=body.get("legacy_layers")
+                    if "legacy_layers" in body
+                    else (body.get("edition_overlap") and [body["edition_overlap"]] or None),
+                    edition_overlap=None,
+                    policy_windows=body.get("policy_windows"),
+                    issue_release=bool(body.get("issue_release", True)),
+                    record_ledger=bool(body.get("record_ledger", False)),
+                )
+                self._send_json(HTTPStatus.OK, payload)
+                return
+
+            if path in (
+                "/api/acl/credential-state", "/api/acl/credentials/state",
+                "/api/acl/technician-state",
+            ):
+                if "credential" in body:
+                    state = self.engine.register_credential_state(
+                        _credential_from_dict(body["credential"]),
+                        reason=str(body.get("reason", "CREDENTIAL_STATE_REGISTERED")),
+                    )
+                else:
+                    state = self.engine.mutate_credential_state(
+                        tech_id=str(body["tech_id"]),
+                        action=str(body.get("action", "suspend")),
+                        value=body.get("value"),
+                        kind=str(body.get("kind", "subsystem")),
+                        reason=body.get("reason"),
+                    )
+                self._send_json(HTTPStatus.OK, {"state": state})
+                return
+
+            if path in ("/api/acl/grants", "/api/acl/temporary-grants"):
+                grant_raw = body.get("grant", body)
+                stored = self.engine.register_temporary_grant(grant_raw)
+                self._send_json(HTTPStatus.OK, {"grant": stored})
+                return
+
+            if path in ("/api/acl/grants/revoke", "/api/acl/temporary-grants/revoke"):
+                stored = self.engine.revoke_temporary_grant(
+                    grant_id=str(body["grant_id"]),
+                    reason=str(body.get("reason", "TEMP_ELEVATION_REVOKED")),
+                )
+                self._send_json(HTTPStatus.OK, {"grant": stored})
+                return
+
+            if path in (
+                "/api/acl/release/revalidate", "/api/acl/releases/revalidate",
+                "/api/acl/result/revalidate", "/api/acl/revalidate",
+            ):
+                release = body["release"] if "release" in body else body
+                cred = _credential_from_dict(body["credential"]) if body.get("credential") else None
+                result = self.engine.revalidate_stored_release(
+                    release=release,
+                    credential=cred,
+                    query_time_utc=body.get("query_time_utc"),
+                    temporary_grants=body.get(
+                        "temporary_grants",
+                        body.get("temporary_elevations", body.get("grants", [])),
+                    ),
+                    legacy_layers=body.get("legacy_layers"),
+                )
+                self._send_json(
+                    HTTPStatus.OK if result["releasable"] else HTTPStatus.FORBIDDEN, result
+                )
+                return
+
             if path == "/api/revisions/resolve":
                 active = self.engine.vault.get_active_edition()
                 res = self.engine.rev_resolver.resolve_revisions(
@@ -192,6 +291,13 @@ class CablewayRequestHandler(BaseHTTPRequestHandler):
                     condition=body.get("condition"),
                     top_k=int(body.get("top_k", 5)),
                     record_ledger=bool(body.get("record_ledger", True)),
+                    temporary_grants=body.get(
+                        "temporary_grants", body.get("temporary_elevations", body.get("grants", []))
+                    ),
+                    temporary_elevations=body.get("temporary_elevations", []),
+                    legacy_layers=body.get("legacy_layers"),
+                    edition_overlap=body.get("edition_overlap"),
+                    include_catalog=bool(body.get("include_catalog", True)),
                 )
                 self._send_json(HTTPStatus.OK, res)
                 return

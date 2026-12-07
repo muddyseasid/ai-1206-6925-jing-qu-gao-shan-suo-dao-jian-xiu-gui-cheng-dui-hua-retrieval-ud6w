@@ -1,0 +1,109 @@
+{
+  "scenario_id": "AUTHZ-OVERLAP-2026-06",
+  "description": "索道检修对话规程清单、临时提级与新版/旧规重叠裁决、持证状态失效传播脚本数据",
+  "anchor_query_time_utc": "2026-06-15T08:00:00Z",
+  "overlap_after_time_utc": "2026-07-01T00:00:00Z",
+  "expired_time_utc": "2026-06-15T17:00:00Z",
+  "grant_expired_time_utc": "2026-06-15T13:00:00Z",
+  "technicians": [
+    {
+      "tech_id": "TECH-JR-EMG-11",
+      "name": "陈抢险",
+      "cert_no": "TS-ROPE-JR-7711",
+      "role_level": "JUNIOR_TECH",
+      "endorsed_stations": ["SUMMIT_ST", "MID_ST", "BASE_ST"],
+      "endorsed_subsystems": ["DETACHABLE_GRIP", "HYDRAULIC_BRAKE", "TOWER_SHEAVE"],
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2026-06-16T00:00:00+08:00",
+      "suspended": false
+    },
+    {
+      "tech_id": "TECH-MID-BRAKE-10",
+      "name": "周明",
+      "cert_no": "TS-ROPE-INT-7710",
+      "role_level": "INTERMEDIATE_TECH",
+      "endorsed_stations": ["SUMMIT_ST", "MID_ST", "BASE_ST"],
+      "endorsed_subsystems": ["DETACHABLE_GRIP", "WIRE_ROPE", "HYDRAULIC_BRAKE", "TOWER_SHEAVE"],
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2028-01-01T00:00:00Z",
+      "suspended": false
+    },
+    {
+      "tech_id": "TECH-SR-AUTHZ-12",
+      "name": "王裁决",
+      "cert_no": "TS-ROPE-SR-7712",
+      "role_level": "SENIOR_TECH",
+      "endorsed_stations": ["SUMMIT_ST", "MID_ST", "BASE_ST"],
+      "endorsed_subsystems": ["DETACHABLE_GRIP", "WIRE_ROPE", "HYDRAULIC_BRAKE", "TOWER_SHEAVE", "RESCUE_EVAC"],
+      "valid_from": "2025-01-01T00:00:00Z",
+      "valid_until": "2028-01-01T00:00:00Z",
+      "suspended": false
+    }
+  ],
+  "temporary_grants": [
+    {
+      "grant_id": "GRANT-EMERG-0615-BRAKE",
+      "tech_id": "TECH-JR-EMG-11",
+      "elevated_role": "SENIOR_TECH",
+      "effective_from": "2026-06-15T07:00:00Z",
+      "effective_until": "2026-06-15T12:00:00Z",
+      "scope_subsystems": ["HYDRAULIC_BRAKE"],
+      "scope_stations": ["SUMMIT_ST", "MID_ST", "BASE_ST"],
+      "clause_ids": [],
+      "authorized_by": "TECH-DIR-04",
+      "grantor_role": "SAFETY_DIRECTOR",
+      "emergency_repair": true,
+      "reason": "山顶站高速制动器抢修，安全总监签发四小时临时提级"
+    }
+  ],
+  "edition_transition": {
+    "edition_id": "SOP-CW-2026-R3-AUTHZ",
+    "note": "新版把液压制动条文与常规窗放宽到中级，但过渡期旧版高级限制仍依法有效",
+    "relaxed_clause_min_roles": {
+      "CW-BRAKE-301": "INTERMEDIATE_TECH"
+    },
+    "policy": {
+      "policy_version": "2026.12.2-authz-overlap",
+      "role_hierarchy": {
+        "JUNIOR_TECH": 1,
+        "INTERMEDIATE_TECH": 2,
+        "SENIOR_TECH": 3,
+        "SAFETY_DIRECTOR": 4
+      },
+      "role_labels": {
+        "JUNIOR_TECH": "初级",
+        "INTERMEDIATE_TECH": "中级",
+        "SENIOR_TECH": "高级",
+        "SAFETY_DIRECTOR": "安全总监"
+      },
+      "acl_policy_windows": [
+        {
+          "window_id": "WIN-BRAKE-R3",
+          "subsystem": "HYDRAULIC_BRAKE",
+          "min_role": "INTERMEDIATE_TECH",
+          "effective_from": "2026-06-15T00:00:00Z",
+          "effective_until": "2027-01-01T00:00:00Z"
+        }
+      ],
+      "edition_overlap": {
+        "overlap_id": "OVL-R2-R3-2026-06",
+        "previous_edition_id": "SOP-CW-2026-R2",
+        "overlap_from": "2026-06-15T00:00:00Z",
+        "overlap_until": "2026-07-01T00:00:00Z",
+        "legacy_policy_windows": [
+          {
+            "window_id": "WIN-BRAKE-2026-LEGACY",
+            "subsystem": "HYDRAULIC_BRAKE",
+            "min_role": "SENIOR_TECH",
+            "effective_from": "2026-01-01T00:00:00+08:00",
+            "effective_until": "2027-01-01T00:00:00+08:00"
+          }
+        ],
+        "legacy_clause_min_roles": {
+          "CW-BRAKE-301": "SENIOR_TECH"
+        }
+      }
+    }
+  },
+  "dialog_query": "高速制动器闸瓦与制动盘单侧间隙、液压站蓄能器氮气预充压力怎么标定？"
+}

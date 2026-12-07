@@ -8,7 +8,7 @@ from .contracts import (
     TechnicianCredential,
     WindowOverlapDiagnostic,
 )
-from .service import LicenseAclPruner, parse_utc_timestamp
+from .service import LicenseAclPruner, credential_fingerprint, parse_utc_timestamp
 
 __all__ = [
     "AclDecision",
@@ -18,5 +18,6 @@ __all__ = [
     "ROLE_RANK",
     "TechnicianCredential",
     "WindowOverlapDiagnostic",
+    "credential_fingerprint",
     "parse_utc_timestamp",
 ]

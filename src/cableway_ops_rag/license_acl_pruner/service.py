@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
 
@@ -30,6 +32,39 @@ def parse_utc_timestamp(ts_text: str) -> float:
     return dt.timestamp()
 
 
+def credential_fingerprint(credential: TechnicianCredential | Mapping[str, Any]) -> str:
+    """Stable SHA-256 fingerprint over every authorization-relevant credential field.
+
+    Demotion, endorsement removal, suspension or certificate window changes all move the
+    fingerprint, so a pruning result computed under an old credential can never be served
+    from cache for the mutated technician state.
+    """
+    if isinstance(credential, TechnicianCredential):
+        payload = {
+            "tech_id": credential.tech_id,
+            "cert_no": credential.cert_no,
+            "role_level": credential.role_level,
+            "endorsed_stations": list(credential.endorsed_stations),
+            "endorsed_subsystems": list(credential.endorsed_subsystems),
+            "valid_from": credential.valid_from,
+            "valid_until": credential.valid_until,
+            "suspended": bool(credential.suspended),
+        }
+    else:
+        payload = {
+            "tech_id": str(credential.get("tech_id", "")),
+            "cert_no": str(credential.get("cert_no", "")),
+            "role_level": str(credential.get("role_level", "")),
+            "endorsed_stations": [str(s) for s in credential.get("endorsed_stations", ())],
+            "endorsed_subsystems": [str(s) for s in credential.get("endorsed_subsystems", ())],
+            "valid_from": str(credential.get("valid_from", "")),
+            "valid_until": str(credential.get("valid_until", "")),
+            "suspended": bool(credential.get("suspended", False)),
+        }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def is_in_half_open_window(query_epoch: float, start_epoch: float, end_epoch: float) -> bool:
     """Return True strictly when start_epoch <= query_epoch < end_epoch."""
     if end_epoch <= start_epoch:
@@ -43,11 +78,21 @@ class LicenseAclPruner:
     def __init__(self, role_hierarchy: dict[str, int] | None = None) -> None:
         self.role_hierarchy = dict(role_hierarchy or ROLE_RANK)
         self._active_config_hash: str = ""
-        self._cache: dict[tuple[str, str, str, str, int], AclPruneResult] = {}
+        self._cache: dict[tuple[Any, ...], AclPruneResult] = {}
         self.invalidation_log: list[dict[str, str]] = []
+        self._invalidation_listeners: list[Any] = []
+
+    def add_invalidation_listener(self, listener: Any) -> None:
+        """Register a downstream cache (e.g. overlap adjudication) that must clear on edition invalidation."""
+        if listener not in self._invalidation_listeners:
+            self._invalidation_listeners.append(listener)
 
     def invalidate_edition(self, config_hash: str, edition_id: str = "", reason: str = "") -> int:
-        """Clear cached ACL pruning results whenever edition config_hash changes."""
+        """Clear cached ACL pruning results whenever edition config_hash changes.
+
+        Also fans the same invalidation out to registered adjudication/catalog listeners so
+        that old permission decisions never survive a release that updates position rules.
+        """
         cleared = len(self._cache)
         self._cache.clear()
         self._active_config_hash = config_hash
@@ -57,6 +102,8 @@ class LicenseAclPruner:
             "reason": reason,
             "cleared_entries": str(cleared),
         })
+        for listener in self._invalidation_listeners:
+            listener.invalidate_edition(config_hash, edition_id=edition_id, reason=reason)
         return cleared
 
     def detect_window_overlaps(self, windows: Sequence[PolicyWindow | Mapping[str, Any]]) -> list[WindowOverlapDiagnostic]:
@@ -154,6 +201,15 @@ class LicenseAclPruner:
                     chosen_role = win.min_role
         return chosen_role
 
+    def effective_required_role(
+        self,
+        clause: Mapping[str, Any],
+        windows: Sequence[PolicyWindow | Mapping[str, Any]],
+        query_epoch: float,
+    ) -> str:
+        """Public wrapper around the max-rank effective role imposed by clause + active windows."""
+        return self._effective_min_role(clause, windows, query_epoch)
+
     def prune_clauses(
         self,
         clauses: Sequence[Mapping[str, Any]],
@@ -170,7 +226,16 @@ class LicenseAclPruner:
         self._active_config_hash = config_hash
 
         query_epoch = parse_utc_timestamp(query_time_utc)
-        cache_key = (config_hash, edition_id, credential.tech_id, station_id, int(query_epoch))
+        # The credential fingerprint is part of the key: a demotion, endorsement removal,
+        # suspension or cert renewal for the same tech_id must never reuse an old decision.
+        cache_key = (
+            config_hash,
+            edition_id,
+            credential.tech_id,
+            station_id,
+            int(query_epoch),
+            credential_fingerprint(credential),
+        )
         cached = self._cache.get(cache_key)
         if cached is not None:
             return AclPruneResult(

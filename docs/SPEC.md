@@ -23,6 +23,25 @@
   - `strict_cycles=False` 时按 `(updated_at_utc, src_clause_id, dst_clause_id)` 字典序断开最旧边生成确定性 DAG。
 - 所有 `status == "REVOKED"`、`status == "SUPERSEDED"` 或存在出边指向活跃新条文的旧条文全部进入 `blocked_clauses`，禁止参与后续召回与引用。
 
+### 1.4 对话规程清单与重叠裁决 (`authz_catalog`)
+- 裁决策略标识固定为 `RESTRICTION_UNION_SCOPED_ELEVATION_V1`，核心对象：
+  - `CredentialStatusSnapshot`：本次裁决实际使用的持证状态戳，含 `status_code`（复用 1.2 码表）、`credential_fingerprint`（对 tech_id/cert_no/role_level/双签注/有效期/suspended 的 SHA-256）、`credential_generation`（权威状态世代，初始 0/登记后从 1 起，每次实质变更 +1）、`effective_role_level/rank`（基础等级与活跃提级取 max）。
+  - `TemporaryElevationGrant`（临时提级单）：`[effective_from, effective_until)` 严格半开；仅在 `grant.tech_id` 匹配、`status=="ACTIVE"`、且条款子系统/站点/`clause_ids` 落入授权 scope 时，把技师**有效角色秩**提升到 `elevated_role`；不改变签注集合，不能复活过期/停权证件。
+  - `LegacyRuleLayer`（新版过渡期旧规则层）：在 `[overlap_from, overlap_until)` 内生效，携带旧版 `policy_windows` 与 `clause_min_roles`（旧版条款角色下限）。
+- 逐条款裁决顺序与合并规则：
+  1. 证件硬门禁：`validate_credential` 失败即全条款拒绝，原因码为 `CERT_EXPIRED`/`CERT_SUSPENDED`/`CERT_NOT_YET_VALID` 等，任何 grant 不得覆盖；
+  2. 条款自身 `[effective_from, effective_until)` 窗口（`CLAUSE_WINDOW_EXPIRED`）；
+  3. 站点与子系统签注硬门禁（`STATION_SCOPE_DENIED` / `SUBSYSTEM_ENDORSEMENT_MISSING`，只认当前持证签注，提级不补签注）；
+  4. 角色要求 = 条款 `min_role` + 全部活跃常规窗 + 全部活跃旧规则层（窗内角色与旧条款下限）的**最大秩并集**；技师有效角色 = 基础角色与全部命中 scope 的活跃 grant 角色的最大秩；
+  5. 秩不足时，若决定性限制来自旧规则层，原因码为 `LEGACY_RULE_OVERLAP_RESTRICTION` 并记录 `blocking_layer_id`，否则 `ROLE_LEVEL_INSUFFICIENT`；放行原因码为 `ALLOWED_BY_BASE_CREDENTIAL` 或 `ALLOWED_VIA_TEMPORARY_ELEVATION`。
+- 重叠诊断：提级窗与任一同时生效限制窗（常规/旧版）在同子系统区间相交（`max(start) < min(end)`）产出 `TEMP_ELEVATION_VS_REGULAR_RULE`（裁决动作为 `SCOPED_ROLE_MAX_MERGE`）；每个活跃旧规则层产出 `NEW_EDITION_VS_LEGACY_RULE`（`RESTRICTION_ROLE_MAX_UNION`）。首尾相接不构成重叠。
+- 缓存键绑定 `config_hash + edition_id + tech_id + station_id + query_epoch + credential_fingerprint + credential_generation + 全部窗/grant/旧层/条款内容`；`invalidate_edition` 清空裁决缓存，并由 `LicenseAclPruner` 的失效监听器扇出（vault 广播目标仍为原三个模块，契约不变）；`invalidate_technician` 按 tech_id 清除。
+- 旧结果复验 `revalidate_release(IssuedRelease)`：`IssuedRelease` 携带 `config_hash`、`credential_fingerprint`、`credential_generation`、`eligible_clause_ids`、`station_id`。
+  - 当前证件失效 → `releasable=false`、`reason_code=OLD_RESULT_BLOCKED_CREDENTIAL_STATE`（旧检索结果一律不得再放行）；
+  - `current_config_hash != release.config_hash`（发版岗位规则更新）→ `releasable=false`、`reason_code=OLD_AUTHZ_DECISION_INVALIDATED_BY_RELEASE`；
+  - 否则用当前状态对原候选逐条重新裁决：降级/撤签注导致失权的条款进入 `blocked_clause_ids`，其余进入 `authorized_clause_ids`，`reason_code=RELEASE_REVALIDATED_FILTERED`（有过滤）或 `RELEASE_REVALIDATED_OK`；无条款内容且指纹/世代变化时保守整单拒绝 `AUTHZ_GENERATION_STALE`。
+- `POST /api/acl/catalog` 响应（`RegulationCatalog.to_dict()`）包含 `credential_status`、`catalog`（仅可查条目）、`all_entries`/`decisions`（全量裁决留痕）、`overlap_diagnostics`、`summary` 与 `release_receipt`；`/api/rag/ask` 响应额外内嵌 `regulation_catalog`，且检索候选池以裁决后的 `eligible_clause_ids` 为准（无额外层时与 `license_acl_pruner` 结果逐集合相等）。
+
 ## 2. 核心数学公式与数值容限
 
 ### 2.1 多路尺度不变 RRF 融合 (`cable_clause_fuser`)
@@ -50,3 +69,10 @@
 | `OOD_NON_ROPEWAY_QUERY` | `lift_ground_check` | Helmholtz 自由能超阈值或缺少索道域词项 |
 | `STALE_VERSION_CONFLICT` | `ropeway_edition_vault` | 乐观锁 `expected_version` 与当前激活版本不一致 |
 | `EMPTY_RELEVANT_SET` | `lift_rag_eval` | 评测样本无正例标注（如拒答/越权用例），跳过 Recall 分母除零 |
+| `ALLOWED_VIA_TEMPORARY_ELEVATION` | `authz_catalog` | 条款在有效临时提级授权 scope 与时间窗内，凭提级角色放行抢修 |
+| `LEGACY_RULE_OVERLAP_RESTRICTION` | `authz_catalog` | 新版已放宽但过渡重叠期旧版规则层仍要求更高角色，系统按限制并集拒绝 |
+| `AUTHORITY_OVERLAP_ADJUDICATED` | `authz_catalog` | 提级/常规或新版/旧规则重叠已由确定性裁决器合并并留痕 |
+| `OLD_RESULT_BLOCKED_CREDENTIAL_STATE` | `authz_catalog` | 旧检索结果复验时证件到期或技师停权，整单不得放行 |
+| `OLD_AUTHZ_DECISION_INVALIDATED_BY_RELEASE` | `authz_catalog` | 发版导致 `config_hash`/岗位规则变化，旧权限裁决与放行回执立即失效 |
+| `AUTHZ_GENERATION_STALE` | `authz_catalog` | 技师状态世代/指纹已变且无法逐条重裁，保守拒绝旧结果 |
+| `RELEASE_REVALIDATED_FILTERED` | `authz_catalog` | 旧结果复验通过硬门禁，但降级/撤签注使部分条款失权，已逐条过滤 |
